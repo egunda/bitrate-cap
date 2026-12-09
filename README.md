@@ -82,6 +82,31 @@ Private GCS Bucket (gs://<YOUR_PRIVATE_BUCKET>)
 
 ---
 
+## Preparing Files Before Deploying
+
+You do **not** need to compile the Go binary locally before deploying—Cloud Run uses Cloud Build + Buildpacks to fetch dependencies and compile automatically from source.
+
+Make sure your deploy directory contains `main.go`, `go.mod`, `go.sum`, and `Procfile`:
+
+1. **Initialize Go Modules** (required so Cloud Buildpacks downloads `cloud.google.com/go/storage` instead of falling back to legacy GOPATH mode):
+
+   ```bash
+   go mod init example.com/dash-bitrate-cap
+   go mod tidy
+   ```
+
+2. **Create `Procfile` manually** (capital `P`, no file extension):
+
+   ```bash
+   echo "web: main" > Procfile
+   ```
+
+   *(Note: For a standard Go `package main` app with `go.mod`, Cloud Buildpacks can also auto-detect the entrypoint without a `Procfile`, but including it keeps the startup command explicit.)*
+
+3. **Check `.gcloudignore`** (if present) to ensure `go.mod` and `go.sum` are **not** ignored.
+
+---
+
 ## Deploying to Cloud Run
 
 Deploy directly from source in this directory:
@@ -93,7 +118,6 @@ gcloud run deploy dash-bitrate-cap \
   --project=<PROJECT_ID> \
   --service-account=dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com \
   --allow-unauthenticated \
-  --set-build-env-vars="GOOGLE_RUNTIME=go122" \
   --set-env-vars="GCS_BUCKET_NAME=<YOUR_PRIVATE_BUCKET>"
 ```
 
@@ -106,9 +130,15 @@ gcloud run deploy dash-bitrate-cap \
   --project=<PROJECT_ID> \
   --service-account=dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com \
   --allow-unauthenticated \
-  --set-build-env-vars="GOOGLE_RUNTIME=go122" \
   --set-env-vars="GCS_BUCKET_NAME=<YOUR_PRIVATE_BUCKET>,GCS_OBJECT_PREFIX=manifests,CACHE_CONTROL=public,max-age=60"
 ```
+
+---
+
+## Troubleshooting Build Errors
+
+- **`cannot find package "cloud.google.com/go/storage" in any of ... ($GOPATH)`** or **`"go get" has been skipped ... legacy GOPATH mode`**:
+  - Verify `go.mod` and `go.sum` exist in the same directory you passed to `--source=.` and are not excluded by `.gcloudignore`. Run `go mod tidy` and re-deploy.
 
 ---
 
