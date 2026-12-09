@@ -88,11 +88,22 @@ You do **not** need to compile the Go binary locally before deploying—Cloud Ru
 
 Make sure your deploy directory contains `main.go`, `go.mod`, `go.sum`, and `Procfile`:
 
-1. **Initialize Go Modules** (required so Cloud Buildpacks downloads `cloud.google.com/go/storage` instead of falling back to legacy GOPATH mode):
+1. **Create `go.mod` and generate `go.sum`** (required so Cloud Buildpacks downloads `cloud.google.com/go/storage` instead of falling back to legacy GOPATH mode):
 
+   Either run:
    ```bash
-   go mod init example.com/dash-bitrate-cap
+   go mod init example.com/tokenizer
    go mod tidy
+   ```
+
+   Or create `go.mod` manually with the following content and then run `go mod tidy` (which automatically populates indirect dependencies and generates `go.sum`):
+
+   ```go
+   module example.com/tokenizer
+
+   go 1.22
+
+   require cloud.google.com/go/storage v1.43.0
    ```
 
 2. **Create `Procfile` manually** (capital `P`, no file extension):
