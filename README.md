@@ -185,7 +185,7 @@ curl "https://<CLOUD_RUN_URL>/videos/manifest.mpd?maxbitrate=2500000"
            - HMAC_SHA_256
            - ED25519
    ```
-   Do not forget to add maxres query string parameter as cachekey to reduce latency and cost.
+   Note that we added maxres and/or maxbitrate query string parameter as cachekey to reduce latency and cost.
    Re-import the updated configuration:
 
    ```bash
