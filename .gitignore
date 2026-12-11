@@ -1,0 +1,18 @@
+# Compiled binaries and Wasm artifacts
+*.wasm
+*.exe
+*.test
+*.out
+cloudrun/main
+service-extension/main
+
+# Local environment / secrets
+.env
+*.pem
+*.key
+*.json
+
+# OS / IDE files
+.DS_Store
+.idea/
+.vscode/

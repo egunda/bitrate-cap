@@ -1,239 +1,232 @@
-# DASH Manifest Bitrate & Resolution Capping Service (Cloud Run + Private GCS)
+# DASH Bitrate & Resolution Capping with Anti-Tampering (Media CDN + Service Extensions + Cloud Run + Private GCS)
 
-A lightweight, high-performance Go service designed for **Google Cloud Run** that fetches DASH (`.mpd`) manifests from a **private Google Cloud Storage (GCS) bucket** and dynamically caps video renditions based on incoming query string parameters (`maxbitrate` and/or `maxres`).
+An end-to-end Google Cloud reference architecture for **secure, dynamic DASH (`.mpd`) bitrate/resolution capping** without modifying your media packaging pipeline:
 
----
-
-## Features
-
-- **Private GCS Bucket Origin**: Authenticates automatically via Cloud Run's attached Service Account using Application Default Credentials (ADC) — no static keys required.
-- **Bitrate Capping (`maxbitrate`)**: Drops video `<Representation>` entries whose `bandwidth` (in bps) exceeds `maxbitrate`, and updates `maxBandwidth` on `<AdaptationSet>`.
-- **Resolution Capping (`maxres`)**: Drops video `<Representation>` (or `<AdaptationSet>`) entries whose `height` exceeds `maxres`, and updates `maxHeight` on `<AdaptationSet>`.
-- **XML-Safe Filtering**: Uses `encoding/xml` streaming with exact byte-offset slicing so XML namespaces (`xmlns:cenc`, `cenc:default_KID`, etc.), DRM `<ContentProtection>` tags, audio/subtitle tracks, comments, and formatting are preserved verbatim.
-- **Passthrough When Uncapped**: If neither `maxbitrate` nor `maxres` is provided, the manifest is served as-is from GCS.
+1. **Google Cloud Media CDN (`REQUIRE_TOKENS`)** cryptographically verifies the signed token (`hdnts` / `hdnea`) at the edge.
+2. **Service Extensions Wasm Plugin (`service-extension/`)** runs at the Media CDN edge to ensure the `maxres` query parameter strictly matches the `maxres` value embedded in the signed token's `Data` field—returning **`403 Forbidden`** immediately if tampered with or stripped.
+3. **Cloud Run Go Service (`cloudrun/`)** fetches the `.mpd` manifest from a **private Google Cloud Storage (GCS) bucket** using Application Default Credentials (ADC), strips video `<Representation>` elements exceeding `maxres` and/or `maxbitrate` while preserving XML namespaces, DRM `<ContentProtection>` tags, and audio/subtitle tracks, and returns the capped manifest.
 
 ---
 
 ## Architecture
 
 ```text
-Player / Media CDN
+Client / Player
    │
-   │  GET /episodes6/283288_hd.mpd?maxbitrate=2500000
-   │  (or ?maxres=720)
+   │  GET /videos/manifest.mpd?maxres=720&country=in&hdnts=FullPath~Expires=...~Data=maxres=720,country=in~hmac=...
    ▼
-Cloud Run (Go Service)
-   │  1. Parses `maxbitrate` / `maxres` query parameters
-   │  2. Fetches object from private GCS bucket via ADC
-   │  3. Strips video <Representation>s above the cap
-   │  4. Returns valid, capped MPD XML
+Google Cloud Media CDN (EdgeCacheService)
+   │  1. Validates signed token (`hdnts` / `hdnea`) via `REQUIRE_TOKENS`
+   │  2. Invokes Service Extension Wasm plugin (`service-extension/`)
+   │       ├─ query `maxres` != token `Data` `maxres`  ──▶  403 Forbidden (blocked at edge)
+   │       └─ query `maxres` == token `Data` `maxres`  ──▶  Forward to origin (or serve from cache)
+   ▼
+Cloud Run (`cloudrun/`)
+   │  3. Reads `.mpd` from Private GCS Bucket via Service Account (ADC)
+   │  4. Removes video <Representation>s above `maxres` / `maxbitrate` (XML-safe)
+   │  5. Returns capped `.mpd` manifest (200 OK)
    ▼
 Private GCS Bucket (gs://<YOUR_PRIVATE_BUCKET>)
 ```
 
 ---
 
-## Query Parameters
+## Repository Structure
 
-| Parameter | Type | Description | Example |
-| :--- | :--- | :--- | :--- |
-| `maxbitrate` | Positive integer (bps) | Keeps only video `<Representation>` elements with `bandwidth <= maxbitrate`. | `?maxbitrate=2500000` |
-| `maxres` | Positive integer (px) | Keeps only video `<Representation>` elements with `height <= maxres`. | `?maxres=720` |
-
-- **Combined usage**: You can pass both `?maxres=1080&maxbitrate=2500000`; both caps are enforced together.
-- **Non-video tracks**: Audio and subtitle `<AdaptationSet>` elements are never removed.
-- **Error handling**:
-  - `400 Bad Request` — Missing manifest path or invalid (non-numeric / `<= 0`) `maxbitrate` or `maxres`.
-  - `404 Not Found` — Requested manifest object does not exist in the GCS bucket.
-  - `502 Bad Gateway` — Error reading from GCS.
-
----
-
-## Environment Variables
-
-| Variable | Required | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `GCS_BUCKET_NAME` | **Yes** | — | Name of the private GCS bucket (without `gs://`). |
-| `GCS_OBJECT_PREFIX` | No | `""` | Optional folder prefix inside the bucket (e.g., `vod/manifests`). |
-| `CACHE_CONTROL` | No | `no-cache, no-store, must-revalidate` | `Cache-Control` response header sent with the manifest. |
-| `PORT` | No | `8080` | HTTP listen port (automatically injected by Cloud Run). |
-
----
-
-## Prerequisites & IAM Setup
-
-1. **Create a dedicated Cloud Run runtime Service Account** (recommended for least privilege):
-
-   ```bash
-   gcloud iam service-accounts create dash-bitrate-cap-sa \
-     --project=<PROJECT_ID> \
-     --display-name="DASH Bitrate Cap Cloud Run SA"
-   ```
-
-2. **Grant `roles/storage.objectViewer` on your private GCS bucket**:
-
-   This is the minimum IAM role required for Cloud Run to read manifest objects from a private bucket.
-
-   ```bash
-   gcloud storage buckets add-iam-policy-binding gs://<YOUR_PRIVATE_BUCKET> \
-     --member="serviceAccount:dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com" \
-     --role="roles/storage.objectViewer"
-   ```
+```text
+.
+├── cloudrun/                   # Cloud Run Go service (private GCS reader + XML-safe MPD capping)
+│   ├── main.go
+│   ├── main_test.go
+│   ├── go.mod
+│   ├── go.sum
+│   ├── Procfile
+│   └── README.md               # Detailed Cloud Run & GCS IAM documentation
+│
+├── service-extension/          # Media CDN Service Extension Proxy-Wasm plugin (Go 1.24 WASI reactor)
+│   ├── main.go
+│   ├── main_test.go
+│   ├── go.mod
+│   ├── go.sum
+│   ├── Dockerfile              # Multi-stage Go 1.24 WASI reactor -> FROM scratch (/plugin.wasm)
+│   └── README.md               # Detailed Service Extensions build & deploy documentation
+│
+├── .gitignore
+└── README.md                   # End-to-end deployment guide (this file)
+```
 
 ---
 
-## Preparing Files Before Deploying
+## End-to-End Deployment Guide
 
-You do **not** need to compile the Go binary locally before deploying—Cloud Run uses Cloud Build + Buildpacks to fetch dependencies and compile automatically from source.
+Replace placeholders (`<PROJECT_ID>`, `<PROJECT_NUMBER>`, `<REGION>`, `<YOUR_PRIVATE_BUCKET>`, `<ARTIFACT_REPO>`, `<EDGE_CACHE_SERVICE>`) with your values.
 
-Make sure your deploy directory contains `main.go`, `go.mod`, `go.sum`, and `Procfile`:
+### Step 1: Grant Cloud Run Read Access to Your Private GCS Bucket
 
-1. **Create `go.mod` and generate `go.sum`** (required so Cloud Buildpacks downloads `cloud.google.com/go/storage` instead of falling back to legacy GOPATH mode):
-
-   Either run:
-   ```bash
-   go mod init example.com/tokenizer
-   go mod tidy
-   ```
-
-   Or create `go.mod` manually with the following content and then run `go mod tidy` (which automatically populates indirect dependencies and generates `go.sum`):
-
-   ```go
-   module example.com/tokenizer
-
-   go 1.22
-
-   require cloud.google.com/go/storage v1.43.0
-   ```
-
-2. **Create `Procfile` manually** (capital `P`, no file extension):
-
-   ```bash
-   echo "web: main" > Procfile
-   ```
-
-   *(Note: For a standard Go `package main` app with `go.mod`, Cloud Buildpacks can also auto-detect the entrypoint without a `Procfile`, but including it keeps the startup command explicit.)*
-
-3. **Check `.gcloudignore`** (if present) to ensure `go.mod` and `go.sum` are **not** ignored.
-
----
-
-## Deploying to Cloud Run
-
-Deploy directly from source in this directory:
+Create a dedicated least-privilege service account and assign **`roles/storage.objectViewer`** on the private GCS bucket:
 
 ```bash
+gcloud iam service-accounts create dash-bitrate-cap-sa \
+  --project=<PROJECT_ID> \
+  --display-name="DASH Bitrate Cap Cloud Run SA"
+
+gcloud storage buckets add-iam-policy-binding gs://<YOUR_PRIVATE_BUCKET> \
+  --member="serviceAccount:dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer"
+```
+
+---
+
+### Step 2: Deploy the Cloud Run Manifest Capping Service (`cloudrun/`)
+
+You do **not** need to compile Go locally—Cloud Run builds from source automatically using `go.mod`, `go.sum`, and `Procfile`:
+
+```bash
+cd cloudrun
+
 gcloud run deploy dash-bitrate-cap \
   --source=. \
-  --region=us-central1 \
+  --region=<REGION> \
   --project=<PROJECT_ID> \
   --service-account=dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com \
   --allow-unauthenticated \
   --set-env-vars="GCS_BUCKET_NAME=<YOUR_PRIVATE_BUCKET>"
 ```
 
-To also set an optional prefix or custom cache header:
+*(Optional env vars: `GCS_OBJECT_PREFIX` if manifests live under a subfolder, and `CACHE_CONTROL` to customize response caching.)*
+
+Verify Cloud Run directly before wiring up Media CDN:
 
 ```bash
-gcloud run deploy dash-bitrate-cap \
-  --source=. \
-  --region=us-central1 \
-  --project=<PROJECT_ID> \
-  --service-account=dash-bitrate-cap-sa@<PROJECT_ID>.iam.gserviceaccount.com \
-  --allow-unauthenticated \
-  --set-env-vars="GCS_BUCKET_NAME=<YOUR_PRIVATE_BUCKET>,GCS_OBJECT_PREFIX=manifests,CACHE_CONTROL=public,max-age=60"
+curl "https://<CLOUD_RUN_URL>/videos/manifest.mpd?maxres=720"
+curl "https://<CLOUD_RUN_URL>/videos/manifest.mpd?maxbitrate=2500000"
 ```
+
+> See [`cloudrun/README.md`](cloudrun/README.md) for all query parameters, environment variables, and troubleshooting tips.
 
 ---
 
-## Troubleshooting Build Errors
+### Step 3: Build & Deploy the Media CDN Service Extension (`service-extension/`)
 
-- **`cannot find package "cloud.google.com/go/storage" in any of ... ($GOPATH)`** or **`"go get" has been skipped ... legacy GOPATH mode`**:
-  - Verify `go.mod` and `go.sum` exist in the same directory you passed to `--source=.` and are not excluded by `.gcloudignore`. Run `go mod tidy` and re-deploy.
+1. **Create an Artifact Registry Docker repository** (if you don't already have one):
 
----
+   ```bash
+   gcloud artifacts repositories create <ARTIFACT_REPO> \
+     --project=<PROJECT_ID> \
+     --location=<REGION> \
+     --repository-format=docker
+   ```
 
-## Example Requests
+2. **Build and push the Wasm OCI image via Cloud Build:**
 
-```bash
-# Cap video bitrate at 2.5 Mbps (2,500,000 bps)
-curl "https://<CLOUD_RUN_URL>/episodes6/283288_hd.mpd?maxbitrate=2500000"
+   ```bash
+   cd ../service-extension
 
-# Cap video resolution at 720p
-curl "https://<CLOUD_RUN_URL>/episodes6/283288_hd.mpd?maxres=720"
+   gcloud builds submit . \
+     --project=<PROJECT_ID> \
+     --tag=<REGION>-docker.pkg.dev/<PROJECT_ID>/<ARTIFACT_REPO>/maxres-guard-wasm:v1
+   ```
 
-# Cap both resolution and bitrate
-curl "https://<CLOUD_RUN_URL>/episodes6/283288_hd.mpd?maxres=720&maxbitrate=2000000"
+3. **Create the `WasmPlugin` and `WasmAction`:**
 
-# No cap (returns original manifest from GCS)
-curl "https://<CLOUD_RUN_URL>/episodes6/283288_hd.mpd"
-```
+   ```bash
+   gcloud service-extensions wasm-plugins create maxres-guard \
+     --project=<PROJECT_ID> \
+     --location=global \
+     --main-version=v1 \
+     --image=<REGION>-docker.pkg.dev/<PROJECT_ID>/<ARTIFACT_REPO>/maxres-guard-wasm:v1 \
+     --log-config=enable=True,sample-rate=1.0,min-log-level=WARN
 
-### Before vs. After (`?maxbitrate=2500000`)
+   gcloud alpha service-extensions wasm-actions create maxres-guard-action \
+     --project=<PROJECT_ID> \
+     --location=global \
+     --wasm-plugin=maxres-guard \
+     --supported-events=REQUEST_HEADERS
+   ```
 
-**Origin MPD (in private GCS):**
-```xml
-<AdaptationSet id="1" mimeType="video/mp4" contentType="video" maxHeight="2160" maxBandwidth="12000000">
-  <Representation id="v360" bandwidth="800000" width="640" height="360">...</Representation>
-  <Representation id="v720" bandwidth="2500000" width="1280" height="720">...</Representation>
-  <Representation id="v1080" bandwidth="5000000" width="1920" height="1080">...</Representation>
-  <Representation id="v2160" bandwidth="12000000" width="3840" height="2160">...</Representation>
-</AdaptationSet>
-```
-
-**Served MPD:**
-```xml
-<AdaptationSet id="1" mimeType="video/mp4" contentType="video" maxHeight="2160" maxBandwidth="2500000">
-  <Representation id="v360" bandwidth="800000" width="640" height="360">...</Representation>
-  <Representation id="v720" bandwidth="2500000" width="1280" height="720">...</Representation>
-</AdaptationSet>
-```
+> See [`service-extension/README.md`](service-extension/README.md) for details on how `x-client-request-url` works with Media CDN `REQUIRE_TOKENS` and how to roll out new plugin versions.
 
 ---
 
-## Media CDN Integration Notes
+### Step 4: Configure Media CDN (`EdgeCacheOrigin` + `EdgeCacheService`)
 
-When placing **Google Cloud Media CDN** (`EdgeCacheService`) in front of this Cloud Run service:
+1. Point a Media CDN `EdgeCacheOrigin` to your Cloud Run hostname (`<CLOUD_RUN_HOSTNAME>`).
+2. Export your `EdgeCacheService`, attach `wasmAction` and `cacheKeyPolicy` on the `.mpd` manifest route, and re-import:
 
-1. **Forward query parameters**: Ensure your Media CDN route forwards `maxbitrate` and/or `maxres` to the Cloud Run origin.
-2. **Cache key isolation**: If you enable CDN caching for `.mpd` responses, include `maxbitrate` and `maxres` in `cacheKeyPolicy.includedQueryParameters` so Media CDN caches each capped manifest variant separately rather than serving a 720p manifest to a 1080p request.
+   ```bash
+   gcloud edge-cache services export <EDGE_CACHE_SERVICE> \
+     --project=<PROJECT_ID> \
+     --location=global \
+     --destination=edge-cache-service.yaml
+   ```
+
+   Update the `.mpd` route rule in `edge-cache-service.yaml`:
+
+   ```yaml
+   routeRules:
+   - priority: '10'
+     matchRules:
+     - ignoreCase: true
+       pathTemplateMatch: /**/manifest.mpd
+     origin: projects/<PROJECT_NUMBER>/locations/global/edgeCacheOrigins/<CLOUD_RUN_ORIGIN>
+     routeAction:
+       wasmAction: projects/<PROJECT_NUMBER>/locations/global/wasmActions/maxres-guard-action
+       cdnPolicy:
+         cacheMode: FORCE_CACHE_ALL
+         cacheKeyPolicy:
+           includedQueryParameters:
+           - maxres
+           - maxbitrate
+         signedRequestMode: REQUIRE_TOKENS
+         signedRequestKeyset: projects/<PROJECT_ID>/locations/global/edgeCacheKeysets/<SHORT_KEYSET>
+         signedTokenOptions:
+           tokenQueryParameter: hdnts
+           allowedSignatureAlgorithms:
+           - HMAC_SHA_256
+           - ED25519
+   ```
+
+   Re-import the updated configuration:
+
+   ```bash
+   gcloud edge-cache services import <EDGE_CACHE_SERVICE> \
+     --project=<PROJECT_ID> \
+     --location=global \
+     --source=edge-cache-service.yaml
+   ```
+
+> **Note:** Allow 2–5 minutes for Media CDN edge POPs to pick up new `WasmPlugin` or `EdgeCacheService` updates.
 
 ---
 
-## Local Development & Testing
+## Verification
 
-### Prerequisites
-- Go 1.22+
+1. **Valid signed URL** (`maxres=720` matches `Data=maxres=720`):
+   ```bash
+   curl -i "https://<MEDIA_CDN_DOMAIN>/videos/manifest.mpd?maxres=720&country=in&hdnts=FullPath~Expires=<EXP>~Data=maxres=720,country=in~hmac=<VALID_HMAC>"
+   ```
+   **Expected:** `HTTP/2 200` with video `<Representation>` elements capped to `height <= 720`.
 
-### Run Unit Tests
-```bash
-go test -v ./...
-```
+2. **Tampered query parameter** (`maxres=1080` while `Data=maxres=720`):
+   ```bash
+   curl -i "https://<MEDIA_CDN_DOMAIN>/videos/manifest.mpd?maxres=1080&country=in&hdnts=FullPath~Expires=<EXP>~Data=maxres=720,country=in~hmac=<VALID_HMAC>"
+   ```
+   **Expected:** `HTTP/2 403` (`Forbidden: maxres parameter mismatch`).
 
-### Run Locally Against a GCS Bucket
-Authenticate with ADC locally and start the server:
-
-```bash
-gcloud auth application-default login
-export GCS_BUCKET_NAME="<YOUR_PRIVATE_BUCKET>"
-go run .
-```
-
-Then test locally:
-```bash
-curl "http://localhost:8080/episodes6/283288_hd.mpd?maxbitrate=2500000"
-```
+3. **Stripped `maxres` query parameter** (omitted while `Data=maxres=720`):
+   ```bash
+   curl -i "https://<MEDIA_CDN_DOMAIN>/videos/manifest.mpd?country=in&hdnts=FullPath~Expires=<EXP>~Data=maxres=720,country=in~hmac=<VALID_HMAC>"
+   ```
+   **Expected:** `HTTP/2 403` (`Forbidden: maxres parameter mismatch`).
 
 ---
 
-## Project Structure
+## Running Unit Tests Locally
 
-```text
-.
-├── main.go        # Cloud Run HTTP server, private GCS reader, and XML-safe MPD filter
-├── main_test.go   # Unit tests for bitrate/resolution capping, XML validity, and error cases
-├── go.mod         # Go module definition (cloud.google.com/go/storage)
-├── go.sum         # Dependency checksums
-├── Procfile       # Cloud Run buildpack entrypoint
-└── README.md      # Project documentation
+```bash
+# Test Cloud Run service
+(cd cloudrun && go test -v ./...)
+
+# Test Service Extension Wasm plugin
+(cd service-extension && go test -v ./...)
 ```
